@@ -469,6 +469,108 @@ const readLocal = (): LocalData => {
 const CANCEL_SERVICE = "0－取消",
   isFinishedVisit = (a: A) =>
     !a.personal && a.status !== "cancelled" && a.service !== CANCEL_SERVICE;
+const CALCULATOR_OPERATORS = ["+", "−", "×", "÷"];
+const CALCULATOR_KEYS = [
+  "AC", "⌫", "%", "÷", "7", "8", "9", "×", "4", "5", "6", "−",
+  "1", "2", "3", "+", "0", ".", "=",
+];
+
+function calculateFinanceExpression(expression: string) {
+  const [first, ...rest] = expression.split(" ");
+  let total = 0;
+  let term = Number(first);
+  for (let index = 0; index < rest.length; index += 2) {
+    const operator = rest[index];
+    const operand = Number(rest[index + 1]);
+    if (operator === "×") term *= operand;
+    else if (operator === "÷") term /= operand;
+    else {
+      total += term;
+      term = operator === "−" ? -operand : operand;
+    }
+  }
+  const result = total + term;
+  return Number.isFinite(result) ? String(Number(result.toPrecision(12))) : null;
+}
+
+function FinanceCalculator() {
+  const [expression, setExpression] = useState("");
+  const [answer, setAnswer] = useState<{ value: string | null } | null>(null);
+
+  function press(key: string) {
+    const value = answer ? answer.value ?? "" : expression;
+    const tokens = value.split(" ");
+    const last = tokens[tokens.length - 1];
+    const pendingOperator = CALCULATOR_OPERATORS.includes(last);
+
+    if (key === "AC") {
+      setExpression("");
+      setAnswer(null);
+    } else if (key === "=") {
+      if (value && !pendingOperator && !answer)
+        setAnswer({ value: calculateFinanceExpression(value) });
+    } else if (key === "⌫") {
+      setExpression(pendingOperator ? tokens.slice(0, -1).join(" ") : value.slice(0, -1).trimEnd());
+      setAnswer(null);
+    } else if (key === "%") {
+      if (last && !pendingOperator) {
+        tokens[tokens.length - 1] = String(Number((Number(last) / 100).toPrecision(12)));
+        setExpression(tokens.join(" "));
+        setAnswer(null);
+      }
+    } else if (CALCULATOR_OPERATORS.includes(key)) {
+      if (!value) return;
+      setExpression(pendingOperator ? [...tokens.slice(0, -1), key].join(" ") : value + " " + key);
+      setAnswer(null);
+    } else {
+      const currentNumber = answer || pendingOperator ? "" : last;
+      if (key === "." && (currentNumber.includes(".") || /e/i.test(currentNumber))) return;
+      if (currentNumber.length >= 15) return;
+      const digit = key === "." && !currentNumber ? "0." : key;
+      const nextNumber = currentNumber === "0" && key !== "." ? digit : currentNumber + digit;
+      const prefix = answer ? [] : pendingOperator ? tokens : tokens.slice(0, -1);
+      setExpression([...prefix, nextNumber].join(" "));
+      setAnswer(null);
+    }
+  }
+
+  return (
+    <details style={{ border: "1px solid var(--line)", borderRadius: 13, background: "#fff", color: "var(--ink)" }}>
+      <summary style={{ padding: "10px 12px", cursor: "pointer", fontSize: 13, fontWeight: 700 }}>
+        計算機
+      </summary>
+      <div style={{ display: "grid", gap: 6, padding: "0 10px 10px" }}>
+        <div style={{ border: "1px solid var(--line)", borderRadius: 10, padding: "7px 10px", textAlign: "right", overflowWrap: "anywhere" }}>
+          {answer && <small style={{ display: "block", color: "var(--muted)" }}>{expression}</small>}
+          <output aria-live="polite" style={{ fontSize: 24, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>
+            {answer ? (answer.value === null ? "無法計算" : Number(answer.value).toLocaleString("zh-TW", { maximumSignificantDigits: 12 })) : expression || "0"}
+          </output>
+        </div>
+        <div role="group" aria-label="計算機按鍵" style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 6 }}>
+          {CALCULATOR_KEYS.map((key) => (
+            <button
+              key={key}
+              type="button"
+              className={key === "=" ? "primary" : undefined}
+              aria-label={key === "AC" ? "清除" : key === "⌫" ? "刪除上一個字元" : undefined}
+              onClick={() => press(key)}
+              style={{
+                minHeight: 40, padding: 0, borderRadius: 9, fontSize: 17, fontWeight: 600,
+                gridColumn: key === "0" ? "span 2" : undefined,
+                ...(key === "=" ? {} : {
+                  background: "#f5f5f5", color: "var(--ink)", border: "1px solid var(--line)",
+                }),
+              }}
+            >
+              {key}
+            </button>
+          ))}
+        </div>
+      </div>
+    </details>
+  );
+}
+
 export default function Home() {
   const [tab, setTab] = useState<"cal" | "people" | "finance" | "services">("cal"),
     [month, setMonth] = useState(new Date()),
@@ -3970,6 +4072,7 @@ export default function Home() {
                   </div>
                 </div>
               )}
+              {financeEditor === "new" && <FinanceCalculator />}
               <label>
                 金額
                 <input
