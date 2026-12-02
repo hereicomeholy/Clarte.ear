@@ -258,6 +258,7 @@ const STORE = "wife-booking-private-v1",
   DRIVE_ROLE_KEY = "clarte-drive-role",
   DRIVE_FILE_KEY = "clarte-drive-file-id",
   DRIVE_FOLDER_KEY = "clarte-drive-folder-id",
+  DRIVE_PENDING_KEY = "clarte-drive-pending-revision",
   servicesSeed = [
     ["輕耳靜密＋耳燭舒淨", 65],
     ["輕耳靜密＋霧潤亮眼", 80],
@@ -457,8 +458,10 @@ const readLocal = (): LocalData => {
     }
   },
   writeLocal = (d: LocalData) => {
-    if (localStorage.getItem(DRIVE_ROLE_KEY) === "viewer") return;
+    const role = localStorage.getItem(DRIVE_ROLE_KEY);
+    if (role === "viewer") return;
     syncMonthlyBookingIncome(d);
+    if (role === "owner") localStorage.setItem(DRIVE_PENDING_KEY, crypto.randomUUID());
     localStorage.setItem(STORE, JSON.stringify(d));
     window.dispatchEvent(new Event("clarte-data-change"));
   },
@@ -619,7 +622,8 @@ export default function Home() {
     await load();
   };
   async function connectDrive() {
-    if (driveBusy) return;
+    if (driveBusy || driveSilentBusy.current) return;
+    driveSilentBusy.current = true;
     setDriveBusy(true);
     setDriveStatus("正在連接 Google Drive…");
     try {
@@ -632,11 +636,14 @@ export default function Home() {
           localData.customers.length > 0 ||
           localData.appointments.length > 0 ||
           (localData.financeRecords || []).length > 0;
-        if (!hasLocalRecords) {
+        if (!hasLocalRecords && !localStorage.getItem(DRIVE_PENDING_KEY)) {
           const existing = await getExistingOwnerBackup(connection.token);
           if (existing) await applyDriveData(existing.data);
         }
+        const revision = localStorage.getItem(DRIVE_PENDING_KEY);
         const setup = await prepareOwnerBackup(connection.token, readLocal());
+        if (revision && revision === localStorage.getItem(DRIVE_PENDING_KEY))
+          localStorage.removeItem(DRIVE_PENDING_KEY);
         localStorage.setItem(DRIVE_FILE_KEY, setup.fileId);
         localStorage.setItem(DRIVE_FOLDER_KEY, setup.folderId);
         driveConnectionRef.current = connection;
@@ -667,6 +674,7 @@ export default function Home() {
     } catch (error) {
       setDriveStatus(error instanceof Error ? error.message : "Google Drive 連線失敗");
     } finally {
+      driveSilentBusy.current = false;
       setDriveBusy(false);
     }
   }
@@ -688,84 +696,66 @@ export default function Home() {
     };
   }, []);
   useEffect(() => {
-    if (!driveConnection || driveConnection.role !== "owner") return;
-    const fileId = localStorage.getItem(DRIVE_FILE_KEY),
-      folderId = localStorage.getItem(DRIVE_FOLDER_KEY);
-    if (!fileId || !folderId) return;
-    const scheduleUpload = () => {
-      if (driveSyncTimer.current) clearTimeout(driveSyncTimer.current);
-      driveSyncTimer.current = setTimeout(async () => {
-        try {
-          setDriveStatus("正在自動備份…");
-          let connection = driveConnectionRef.current || driveConnection;
-          if (connection.expiresAt <= Date.now() + 120000) {
-            connection = await reconnectGoogleDriveSilently("owner");
-            if (connection.role !== "owner")
-              throw new Error("請使用主要帳號連接");
-            driveConnectionRef.current = connection;
-            setDriveConnection(connection);
-          }
-          await uploadOwnerBackup(
-            connection.token,
-            fileId,
-            folderId,
-            readLocal(),
-          );
-          setDriveStatus("已連接 · 剛剛完成備份");
-        } catch {
-          setDriveStatus("Google 授權已到期，請重新連接以繼續備份");
-        }
-      }, 4000);
-    };
-    window.addEventListener("clarte-data-change", scheduleUpload);
-    return () => {
-      window.removeEventListener("clarte-data-change", scheduleUpload);
-      if (driveSyncTimer.current) clearTimeout(driveSyncTimer.current);
-    };
-  }, [driveConnection]);
-  useEffect(() => {
     if (driveRole !== "owner") return;
     let disposed = false;
-    const restoreOwnerDrive = async () => {
-      const fileId = localStorage.getItem(DRIVE_FILE_KEY),
-        folderId = localStorage.getItem(DRIVE_FOLDER_KEY),
-        current = driveConnectionRef.current;
+    const syncPendingEdits = async () => {
+      const revision = localStorage.getItem(DRIVE_PENDING_KEY);
+      const fileId = localStorage.getItem(DRIVE_FILE_KEY);
+      const folderId = localStorage.getItem(DRIVE_FOLDER_KEY);
       if (
-        !fileId ||
-        !folderId ||
-        driveSilentBusy.current ||
-        (current && current.expiresAt > Date.now() + 120000)
-      )
-        return;
+        localStorage.getItem(DRIVE_ROLE_KEY) !== "owner" ||
+        !revision || !fileId || !folderId || driveSilentBusy.current || !navigator.onLine
+      ) return;
+
       driveSilentBusy.current = true;
+      let reconnecting = false;
       try {
-        if (!disposed) setDriveStatus("正在自動恢復 Google Drive 連線…");
-        const connection = await reconnectGoogleDriveSilently("owner");
-        if (connection.role !== "owner")
-          throw new Error("請使用主要帳號連接");
-        driveConnectionRef.current = connection;
-        if (!disposed) setDriveConnection(connection);
+        if (!disposed) setDriveStatus("正在自動備份…");
+        let connection = driveConnectionRef.current;
+        if (!connection || connection.role !== "owner" || connection.expiresAt <= Date.now() + 120000) {
+          reconnecting = true;
+          connection = await reconnectGoogleDriveSilently("owner");
+          if (connection.role !== "owner") throw new Error("請使用主要帳號連接");
+          driveConnectionRef.current = connection;
+          if (!disposed) setDriveConnection(connection);
+          reconnecting = false;
+        }
         await uploadOwnerBackup(connection.token, fileId, folderId, readLocal());
-        if (!disposed) setDriveStatus("已連接 · 自動備份已恢復");
+        if (revision === localStorage.getItem(DRIVE_PENDING_KEY))
+          localStorage.removeItem(DRIVE_PENDING_KEY);
+        if (!disposed) setDriveStatus(localStorage.getItem(DRIVE_PENDING_KEY)
+          ? "有尚未同步的變更，將自動重試"
+          : "已連接 · 剛剛完成備份");
       } catch {
-        if (!disposed)
-          setDriveStatus("無法自動續期，請按一次連接 Google Drive");
+        if (!disposed) setDriveStatus(reconnecting
+          ? "變更已儲存。請重新連接 Google Drive 以繼續備份"
+          : "變更已儲存，備份尚未完成，將自動重試");
       } finally {
         driveSilentBusy.current = false;
       }
     };
-    void restoreOwnerDrive();
-    const timer = window.setInterval(restoreOwnerDrive, 60000),
-      onFocus = () => void restoreOwnerDrive(),
-      onVisible = () => {
-        if (document.visibilityState === "visible") void restoreOwnerDrive();
-      };
-    window.addEventListener("focus", onFocus);
+
+    const scheduleUpload = () => {
+      if (driveSyncTimer.current) clearTimeout(driveSyncTimer.current);
+      setDriveStatus("有尚未同步的變更，等待自動備份");
+      driveSyncTimer.current = setTimeout(syncPendingEdits, 4000);
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void syncPendingEdits();
+    };
+    void syncPendingEdits();
+    const timer = window.setInterval(syncPendingEdits, 60000);
+    window.addEventListener("clarte-data-change", scheduleUpload);
+    window.addEventListener("focus", syncPendingEdits);
+    window.addEventListener("online", syncPendingEdits);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       disposed = true;
+      if (driveSyncTimer.current) clearTimeout(driveSyncTimer.current);
       window.clearInterval(timer);
-      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("clarte-data-change", scheduleUpload);
+      window.removeEventListener("focus", syncPendingEdits);
+      window.removeEventListener("online", syncPendingEdits);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [driveRole]);
@@ -810,11 +800,13 @@ export default function Home() {
         if (document.visibilityState === "visible") void refreshFromDrive();
       };
     window.addEventListener("focus", onFocus);
+    window.addEventListener("online", onFocus);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       disposed = true;
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onFocus);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [driveRole]);
@@ -829,7 +821,9 @@ export default function Home() {
       setDriveStatus(
         storedDriveRole === "viewer"
           ? "正在自動取得最新資料…"
-          : "正在自動恢復 Google Drive 連線…",
+          : localStorage.getItem(DRIVE_PENDING_KEY)
+            ? "有尚未同步的變更，等待自動備份"
+            : "已設定 Google Drive 自動備份",
       );
     }
   }, []);
